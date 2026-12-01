@@ -30,8 +30,8 @@ android {
         applicationId = "com.strawing.duckusb.servicehide"
         minSdk = 26
         targetSdk = 35
-        versionCode = 33
-        versionName = "2.1.7-service.2"
+        versionCode = 35
+        versionName = "2.1.7-service.4"
         vectorDrawables { useSupportLibrary = true }
     }
 

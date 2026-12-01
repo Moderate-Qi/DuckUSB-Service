@@ -23,7 +23,7 @@ object RootTools {
         Shell.setDefaultBuilder(
             Shell.Builder.create()
                 .setFlags(Shell.FLAG_MOUNT_MASTER or Shell.FLAG_REDIRECT_STDERR)
-                .setTimeout(20)
+                .setTimeout(45)
         )
     }
 

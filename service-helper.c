@@ -16,12 +16,13 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #define BASE "/data/adb/duckusb-service"
 #define AUTH "/dev/socket/adbd"
-struct record { int pid, listener, poller; uint64_t inode; };
+struct record { int pid, listener, poller; uint64_t inode, event_data; unsigned event_flags; bool has_event; };
 static volatile sig_atomic_t stop_requested;
 static void stopped(int signal_number) { (void)signal_number; stop_requested = 1; }
 
@@ -75,16 +76,23 @@ static void report(const char* state, int pid, int error) {
     printf("%s pid=%d errno=%d\n", state, pid, error);
     fflush(stdout);
 }
-static void save_record(const struct record* record) {
+static bool save_record(const struct record* record) {
     FILE* file = fopen(BASE "/receipt", "w");
-    if (file) { fprintf(file, "%d %d %d %" PRIu64 "\n", record->pid, record->listener, record->poller, record->inode); fclose(file); }
+    if (!file) return false;
+    bool ok = fprintf(file, "%d %d %d %" PRIu64 " %x %" PRIx64 "\n",
+                      record->pid, record->listener, record->poller, record->inode,
+                      record->event_flags, record->event_data) > 0;
+    return fclose(file) == 0 && ok;
 }
 static bool read_record(struct record* record) {
     FILE* file = fopen(BASE "/receipt", "r");
     if (!file) return false;
-    int count = fscanf(file, "%d %d %d %" SCNu64, &record->pid, &record->listener, &record->poller, &record->inode);
+    int count = fscanf(file, "%d %d %d %" SCNu64 " %x %" SCNx64,
+                       &record->pid, &record->listener, &record->poller, &record->inode,
+                       &record->event_flags, &record->event_data);
     fclose(file);
-    return count == 4;
+    record->has_event = count == 6;
+    return count == 4 || count == 6;
 }
 static uint64_t fd_inode(int pid, int fd) {
     char path[128], target[128];
@@ -112,6 +120,7 @@ static bool find_listener(int pid, struct record* record) {
     DIR* directory = opendir(path);
     if (!directory) return false;
     int listener = -1, poller = -1;
+    unsigned event_flags = 0; uint64_t event_data = 0;
     struct dirent* entry;
     while ((entry = readdir(directory))) {
         int fd = atoi(entry->d_name);
@@ -128,13 +137,13 @@ static bool find_listener(int pid, struct record* record) {
         file = fopen(path, "r");
         if (!file) continue;
         while (fgets(line, sizeof(line), file))
-            if (sscanf(line, "tfd: %d", &watched) == 1 && watched == listener) { poller = fd; break; }
+            if (sscanf(line, "tfd: %d events: %x data: %" SCNx64, &watched, &event_flags, &event_data) == 3 && watched == listener) { poller = fd; break; }
         fclose(file);
         if (poller >= 0) break;
     }
     closedir(directory);
     if (poller < 0) return false;
-    *record = (struct record){pid, listener, poller, inode};
+    *record = (struct record){pid, listener, poller, inode, event_data, event_flags, true};
     return true;
 }
 static int change_listener(const struct record* record, bool restore) {
@@ -143,22 +152,33 @@ static int change_listener(const struct record* record, bool restore) {
     if (process < 0) return -1;
     int listener = syscall(__NR_pidfd_getfd, process, record->listener, 0);
     int poller = syscall(__NR_pidfd_getfd, process, record->poller, 0);
-    int result = -1, error = errno;
+    int result = -1, error = errno, saved_fd = -1, saved_flags = 0;
+    bool borrowed = false;
     if (listener < 0 || poller < 0) goto done;
+    // The epoll key includes the original descriptor number. That number may already be
+    // occupied in this process (often by pidfd or epoll itself): save and restore it.
     if (listener != record->listener) {
         errno = 0;
-        if (fcntl(record->listener, F_GETFD) != -1 || errno != EBADF) { error = EBUSY; goto done; }
+        saved_flags = fcntl(record->listener, F_GETFD);
+        if (saved_flags >= 0) {
+            saved_fd = fcntl(record->listener, F_DUPFD_CLOEXEC, record->listener + 1);
+            if (saved_fd < 0) { error = errno; goto done; }
+        } else if (errno != EBADF) { error = errno; goto done; }
         if (dup3(listener, record->listener, O_CLOEXEC) < 0) { error = errno; goto done; }
+        if (poller == record->listener) poller = saved_fd;
+        if (process == record->listener) process = saved_fd;
         close(listener);
         listener = record->listener;
+        borrowed = true;
     }
     struct sockaddr_un address;
     socklen_t length = sizeof(address);
     if (getsockname(listener, (struct sockaddr*)&address, &length) != 0 ||
         length != offsetof(struct sockaddr_un, sun_path) + 13 || address.sun_family != AF_UNIX ||
         memcmp(address.sun_path, "\0jdwp-control", 13) != 0) { error = EINVAL; goto done; }
-    struct epoll_event event = {.events = EPOLLIN};
-    event.data.fd = -1;
+    struct epoll_event event = {.events = record->event_flags};
+    event.data.u64 = record->event_data;
+    if (restore && !record->has_event) { error = ENODATA; goto done; }
     if (restore) {
         if (listen(listener, 4) != 0) { error = errno; goto done; }
         if (epoll_ctl(poller, EPOLL_CTL_ADD, listener, &event) != 0 && errno != EEXIST) { error = errno; goto done; }
@@ -173,8 +193,17 @@ static int change_listener(const struct record* record, bool restore) {
     result = 0; error = 0;
 done:
     if (listener >= 0) close(listener);
+    if (borrowed && saved_fd >= 0) {
+        if (dup3(saved_fd, record->listener, (saved_flags & FD_CLOEXEC) ? O_CLOEXEC : 0) < 0) {
+            error = errno; result = -1;
+        } else {
+            if (poller == saved_fd) poller = record->listener;
+            if (process == saved_fd) process = record->listener;
+        }
+    }
+    if (saved_fd >= 0 && saved_fd != poller && saved_fd != process) close(saved_fd);
     if (poller >= 0) close(poller);
-    close(process);
+    if (process >= 0 && process != poller) close(process);
     errno = error;
     return result;
 }
@@ -203,6 +232,34 @@ static int restore_auth(const char* endpoint, int expected_pid) {
     if (!socket_exists(endpoint)) return 0;
     return rename(endpoint, AUTH);
 }
+// A shutdown UNIX listener cannot reliably be revived with listen().
+// Ask init to restart adbd when a disabled listener must be recovered.
+static int restart_adbd(int old_pid) {
+    pid_t child = fork();
+    if (child < 0) return -1;
+    if (child == 0) {
+        execl("/system/bin/setprop", "setprop", "ctl.restart", "adbd", (char*)NULL);
+        _exit(127);
+    }
+    int status_code = 0;
+    if (waitpid(child, &status_code, 0) != child || !WIFEXITED(status_code) || WEXITSTATUS(status_code) != 0) {
+        errno = EIO; return -1;
+    }
+    for (int i = 0; i < 25; ++i) {
+        int pid = daemon_pid();
+        if (pid > 0 && pid != old_pid) return 0;
+        sleep(1);
+    }
+    errno = ETIMEDOUT;
+    return -1;
+}
+static int restore_runtime(const char* endpoint, const struct record* record) {
+    if (record->pid <= 0 || daemon_pid() != record->pid) return 0;
+    if (restore_auth(endpoint, record->pid) != 0) return -1;
+    struct record live;
+    if (find_listener(record->pid, &live) && live.inode == record->inode) return 0;
+    return restart_adbd(record->pid);
+}
 int main(int argc, char** argv) {
     if (getuid() != 0 || argc != 3) return 2;
     const char* operation = argv[1], *endpoint = argv[2];
@@ -214,9 +271,7 @@ int main(int argc, char** argv) {
     struct record record = {0};
     if (strcmp(operation, "restore") == 0) {
         bool receipt = read_record(&record);
-        int auth = restore_auth(endpoint, record.pid);
-        int error = auth == 0 ? 0 : errno;
-        if (receipt && record.pid == daemon_pid() && change_listener(&record, true) != 0) error = errno;
+        int error = receipt && restore_runtime(endpoint, &record) != 0 ? errno : 0;
         report(error == 0 ? "STOPPED" : "RESTORE_FAILED", daemon_pid(), error);
         return error == 0 ? 0 : 5;
     }
@@ -229,19 +284,25 @@ int main(int argc, char** argv) {
             struct record next;
             if (find_listener(pid, &next)) {
                 // Save enough information to restore even after an abnormal helper exit.
-                save_record(&next);
+                if (!save_record(&next)) {
+                    error_pid = pid; report("RECEIPT_FAILED", pid, errno); continue;
+                }
                 if (change_listener(&next, false) == 0) {
                     record = next;
                     if (prepare_auth(endpoint) == 0) { handled_pid = pid; report("ACTIVE", pid, 0); }
-                    else { int error = errno; change_listener(&record, true); record.pid = 0; error_pid = pid; report("AUTH_MOVE_FAILED", pid, error); }
+                    else {
+                        int error = errno;
+                        int recovery_error = restore_runtime(endpoint, &record) == 0 ? 0 : errno;
+                        record.pid = 0; error_pid = pid;
+                        report(recovery_error ? "RESTORE_FAILED" : "AUTH_MOVE_FAILED", pid,
+                               recovery_error ? recovery_error : error);
+                    }
                 } else if (error_pid != pid) { error_pid = pid; report("JDWP_ACCESS_FAILED", pid, errno); }
             }
         }
         sleep(1);
     }
-    int auth = restore_auth(endpoint, record.pid);
-    int error = auth == 0 ? 0 : errno;
-    if (record.pid == daemon_pid() && change_listener(&record, true) != 0) error = errno;
+    int error = restore_runtime(endpoint, &record) == 0 ? 0 : errno;
     report(error == 0 ? "STOPPED" : "RESTORE_FAILED", daemon_pid(), error);
     close(lock);
     return error == 0 ? 0 : 7;

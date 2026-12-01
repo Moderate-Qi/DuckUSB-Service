@@ -16,13 +16,13 @@
 
 ## 使用方式
 
-1. 从本仓库 Releases 下载 `DuckUSB-Service-2.1.7-service.2-arm64.apk`，安装配套 APK。
+1. 从本仓库 Releases 下载 `DuckUSB-Service-2.1.7-service.4-arm64.apk`，安装配套 APK。
 2. 在 LSPosed 中启用模块，选择“系统框架”，然后重启手机。
 3. 进入 Behaviour 页面，按需启用调试状态、查询路径、通知、USB 属性和服务侧 Socket 开关。
 4. 查看状态区域：属性显示 `ACTIVE HAL`，Socket helper 显示 `ACTIVE`。
-5. 更换模块或调整 Socket 功能时，先关闭服务侧开关，等待状态显示 `STOPPED`，再进行后续操作。
+5. 更换模块或调整 Socket 功能时，先关闭服务侧开关，等待状态显示 `STOPPED`。关闭时会重启 `adbd`，ADB 连接可能短暂断开。
 
-## 实测环境
+## 历史实测环境
 
 小米 14 Ultra，HyperOS 3.0.5.0，Android 16，SukiSU Ultra v4.3.0 / 41131-6（LKM），Zygisk Next 1.5.2（864），LSPosed 2.2.1（7912）。系统原始安全补丁日期为 2025-11-01。
 
