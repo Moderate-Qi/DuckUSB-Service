@@ -3,12 +3,16 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/inotify.h>
+#include <sys/signalfd.h>
 #include <sys/stat.h>
 #include <sys/system_properties.h>
 #include <sys/wait.h>
@@ -21,12 +25,33 @@
 #define N 4
 static const char *keys[N] = {"persist.sys.usb.config", "init.svc.adbd", "sys.usb.state", "sys.usb.config"};
 static const char *masks[N] = {"mtp", "stopped", "mtp", "mtp"};
+static const prop_info *key_pi[N];
+static const prop_info *vendor_pi, *configfs_pi, *gadget_hal_pi;
 static char original[N][PROP_VALUE_MAX], boot[80];
 static bool changed[N];
 static volatile sig_atomic_t stopping;
 static const char *rp;
 static void stop_signal(int n) { (void)n; stopping = 1; }
+static void prop_copy(void *cookie, const char *name, const char *value, uint32_t serial) {
+    (void)name; (void)serial;
+    snprintf((char *)cookie, PROP_VALUE_MAX, "%s", value);
+}
+static void prop_cached(const prop_info **slot, const char *key, char *out) {
+    out[0] = 0;
+    if (!*slot) *slot = __system_property_find(key);
+    if (!*slot) return;
+    __system_property_read_callback(*slot, prop_copy, out);
+}
 static void prop(const char *key, char *out) { out[0] = 0; __system_property_get(key, out); }
+static void drain_fd(int fd) {
+    char buf[512];
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n > 0) continue;
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+}
 static bool text_read(const char *path, char *out, size_t n) {
     FILE *f = fopen(path, "r");
     if (!f) { out[0] = 0; return false; }
@@ -63,10 +88,14 @@ static bool adbd_alive(void) {
     DIR *d = opendir("/proc"); if (!d) return false;
     struct dirent *e; bool found = false;
     while ((e = readdir(d))) {
-        if (atoi(e->d_name) <= 0) continue;
-        char path[320], name[64];
-        snprintf(path, sizeof(path), "/proc/%s/comm", e->d_name);
-        if (text_read(path, name, sizeof(name)) && strcmp(name, "adbd") == 0) { found = true; break; }
+        if (e->d_name[0] < '1' || e->d_name[0] > '9') continue;
+        char path[64], name[16];
+        snprintf(path, sizeof(path), "/proc/%d/comm", atoi(e->d_name));
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        ssize_t n = read(fd, name, sizeof(name));
+        close(fd);
+        if (n == 5 && memcmp(name, "adbd\n", 5) == 0) { found = true; break; }
     }
     closedir(d); return found;
 }
@@ -87,6 +116,9 @@ static bool run_rp(const char *flag, const char *key, const char *value, char *o
     if (output && pipe(pipefd) != 0) return false;
     pid_t pid = fork();
     if (pid == 0) {
+        sigset_t empty;
+        sigemptyset(&empty);
+        sigprocmask(SIG_SETMASK, &empty, NULL);
         if (output) { close(pipefd[0]); dup2(pipefd[1], STDOUT_FILENO); close(pipefd[1]); }
         if (value) execl(rp, rp, flag, key, value, (char *)NULL);
         else execl(rp, rp, flag, key, (char *)NULL);
@@ -138,7 +170,7 @@ static bool apply(int i, const char *current) {
     snprintf(original[i], sizeof(original[i]), "%s", current);
     changed[i] = true;
     if (!save() || !run_rp("-n", keys[i], masks[i], NULL)) return false;
-    char after[PROP_VALUE_MAX]; prop(keys[i], after);
+    char after[PROP_VALUE_MAX]; prop_cached(&key_pi[i], keys[i], after);
     return strcmp(after, masks[i]) == 0;
 }
 static bool restore(void) {
@@ -160,7 +192,8 @@ static bool restore(void) {
 }
 static bool hal_selected(void) {
     char a[PROP_VALUE_MAX], b[PROP_VALUE_MAX];
-    prop("sys.usb.configfs", a); prop("vendor.usb.use_gadget_hal", b);
+    prop_cached(&configfs_pi, "sys.usb.configfs", a);
+    prop_cached(&gadget_hal_pi, "vendor.usb.use_gadget_hal", b);
     return !strcmp(a, "2") && !strcmp(b, "1");
 }
 static bool hal_route(void) {
@@ -178,7 +211,8 @@ static bool hal_route(void) {
 }
 static bool config_step(bool route, char *candidate, long long *since) {
     char cfg[PROP_VALUE_MAX], vendor[PROP_VALUE_MAX];
-    prop("sys.usb.config", cfg); prop("vendor.usb.config", vendor);
+    prop_cached(&key_pi[3], keys[3], cfg);
+    prop_cached(&vendor_pi, "vendor.usb.config", vendor);
     if (!route || !hal_selected()) {
         candidate[0] = 0; *since = 0;
         // A switch to legacy control needs its real input back immediately.
@@ -196,9 +230,9 @@ static bool config_step(bool route, char *candidate, long long *since) {
     if (strcmp(candidate, cfg)) { snprintf(candidate, PROP_VALUE_MAX, "%s", cfg); *since = now_ms(); return true; }
     if (now_ms() - *since < 2000) return true;
     // Allow init's actual sys->vendor handoff to complete before masking its read surface.
-    char again[PROP_VALUE_MAX]; prop("sys.usb.config", again);
+    char again[PROP_VALUE_MAX]; prop_cached(&key_pi[3], keys[3], again);
     if (strcmp(again, cfg)) { candidate[0] = 0; return true; }
-    prop("vendor.usb.config", again);
+    prop_cached(&vendor_pi, "vendor.usb.config", again);
     if (strcmp(again, cfg)) { candidate[0] = 0; return true; }
     return apply(3, cfg);
 }
@@ -227,23 +261,67 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "watch") || !enabled()) return 6;
     if (!detach_launcher()) { status("DETACH_FAILED"); return 7; }
-    signal(SIGTERM, stop_signal); signal(SIGINT, stop_signal);
+    struct sigaction sa = {0};
+    sa.sa_handler = stop_signal;
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+    // Use signalfd + inotify in poll() so idle ticks skip enabled-file I/O and react to stops immediately.
+    sigset_t sigmask;
+    sigemptyset(&sigmask);
+    sigaddset(&sigmask, SIGTERM);
+    sigaddset(&sigmask, SIGINT);
+    int sigfd = -1;
+    if (sigprocmask(SIG_BLOCK, &sigmask, NULL) == 0) {
+        sigfd = signalfd(-1, &sigmask, SFD_NONBLOCK | SFD_CLOEXEC);
+        if (sigfd < 0) sigprocmask(SIG_UNBLOCK, &sigmask, NULL);
+    }
+    int ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    int wd_base = (ifd >= 0) ? inotify_add_watch(ifd, BASE, IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE | IN_CREATE) : -1;
+    int wd_sock = (ifd >= 0) ? inotify_add_watch(ifd, "/dev/socket", IN_CREATE | IN_MOVED_TO | IN_DELETE) : -1;
     char pid[32]; snprintf(pid, sizeof(pid), "%d", getpid()); text_write(BASE "/pid", pid);
     if (!previous) capture_legacy();
-    if (!save()) { status("SAVE_FAILED"); return 8; }
-    bool route = hal_route(), ok = true;
+    if (!save()) {
+        status("SAVE_FAILED");
+        if (ifd >= 0) close(ifd);
+        if (sigfd >= 0) close(sigfd);
+        return 8;
+    }
+    bool route = hal_route(), ok = true, check_enabled = true;
     char candidate[PROP_VALUE_MAX] = {0}; long long since = 0;
-    while (!stopping && enabled()) {
+    while (!stopping) {
+        if (check_enabled) {
+            if (!enabled()) break;
+            check_enabled = wd_base < 0;
+        }
         for (int i = 0; i < 3; ++i) {
-            char current[PROP_VALUE_MAX]; prop(keys[i], current);
+            char current[PROP_VALUE_MAX]; prop_cached(&key_pi[i], keys[i], current);
             if (current[0] && !apply(i, current)) { ok = false; break; }
         }
         if (!ok || !config_step(route, candidate, &since)) { ok = false; break; }
-        char cfg[PROP_VALUE_MAX]; prop(keys[3], cfg);
+        char cfg[PROP_VALUE_MAX]; prop_cached(&key_pi[3], keys[3], cfg);
         bool hal = route && hal_selected();
         status(hal && !has_adb(cfg) ? "ACTIVE HAL" : hal ? "WAITING HAL SETTLE" : "ACTIVE BASE (HAL route unavailable)");
-        sleep(1);
+        struct pollfd pfds[2];
+        nfds_t nfds = 0;
+        int idx_sig = -1, idx_ino = -1;
+        if (sigfd >= 0) { idx_sig = (int)nfds; pfds[nfds++] = (struct pollfd){.fd = sigfd, .events = POLLIN, .revents = 0}; }
+        if (ifd >= 0 && (wd_base >= 0 || wd_sock >= 0)) { idx_ino = (int)nfds; pfds[nfds++] = (struct pollfd){.fd = ifd, .events = POLLIN, .revents = 0}; }
+        int timeout_ms = wd_base >= 0 ? 5000 : 1000;
+        if (candidate[0]) {
+            long long elapsed = now_ms() - since;
+            long long remain = elapsed >= 2000 ? 100 : 2000 - elapsed;
+            timeout_ms = remain > 500 ? 500 : (int)remain;
+        }
+        int ready = poll(pfds, nfds, timeout_ms);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (idx_sig >= 0 && (pfds[idx_sig].revents & POLLIN)) { drain_fd(sigfd); stopping = 1; break; }
+        if (idx_ino >= 0 && (pfds[idx_ino].revents & POLLIN)) { drain_fd(ifd); check_enabled = true; }
     }
+    if (ifd >= 0) close(ifd);
+    if (sigfd >= 0) close(sigfd);
     bool restored = restore();
     status(!restored ? "RESTORE_FAILED" : ok ? "STOPPED" : "WRITE_FAILED (restored)");
     close(lock); return restored && ok ? 0 : 9;
