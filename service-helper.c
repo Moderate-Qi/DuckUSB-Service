@@ -4,14 +4,17 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <poll.h>
 #include <signal.h>
-#include <stddef.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/file.h>
+#include <sys/inotify.h>
+#include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -44,24 +47,45 @@ static int detach_launcher(void) {
     return result;
 }
 
+static bool is_adbd_pid(int pid) {
+    if (pid <= 0) return false;
+    char path[64], name[16];
+    snprintf(path, sizeof(path), "/proc/%d/comm", pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    ssize_t length = read(fd, name, sizeof(name));
+    close(fd);
+    return length == 5 && memcmp(name, "adbd\n", 5) == 0;
+}
 static int daemon_pid(void) {
     DIR* directory = opendir("/proc");
     if (!directory) return -1;
     struct dirent* entry;
     int result = -1;
     while ((entry = readdir(directory))) {
+        if (entry->d_name[0] < '1' || entry->d_name[0] > '9') continue;
         int pid = atoi(entry->d_name);
-        if (pid <= 0) continue;
-        char path[128], name[64] = {0};
-        snprintf(path, sizeof(path), "/proc/%d/comm", pid);
-        FILE* file = fopen(path, "r");
-        if (!file) continue;
-        char* got = fgets(name, sizeof(name), file);
-        fclose(file);
-        if (got && strcmp(name, "adbd\n") == 0) { result = pid; break; }
+        if (is_adbd_pid(pid)) { result = pid; break; }
     }
     closedir(directory);
     return result;
+}
+static int open_adbd_pidfd(int pid) {
+    if (pid <= 0) return -1;
+    int fd = (int)syscall(__NR_pidfd_open, pid, 0);
+    if (fd < 0) return -1;
+    // Re-verify after opening so a recycled PID is never pinned as adbd.
+    if (!is_adbd_pid(pid)) { close(fd); return -1; }
+    return fd;
+}
+static void drain_fd(int fd) {
+    char buffer[512];
+    for (;;) {
+        ssize_t count = read(fd, buffer, sizeof(buffer));
+        if (count > 0) continue;
+        if (count < 0 && errno == EINTR) continue;
+        break;
+    }
 }
 static bool is_enabled(void) {
     FILE* file = fopen(BASE "/enabled", "r");
@@ -147,7 +171,7 @@ static bool find_listener(int pid, struct record* record) {
     return true;
 }
 static int change_listener(const struct record* record, bool restore) {
-    if (record->listener < 6 || daemon_pid() != record->pid || fd_inode(record->pid, record->listener) != record->inode) { errno = ESRCH; return -1; }
+    if (record->listener < 6 || !is_adbd_pid(record->pid) || fd_inode(record->pid, record->listener) != record->inode) { errno = ESRCH; return -1; }
     int process = syscall(__NR_pidfd_open, record->pid, 0);
     if (process < 0) return -1;
     int listener = syscall(__NR_pidfd_getfd, process, record->listener, 0);
@@ -227,7 +251,7 @@ static int prepare_auth(const char* endpoint) {
     return rename(AUTH, endpoint);
 }
 static int restore_auth(const char* endpoint, int expected_pid) {
-    if (expected_pid <= 0 || daemon_pid() != expected_pid) return 0;
+    if (!is_adbd_pid(expected_pid)) return 0;
     if (socket_exists(AUTH)) return 0;
     if (!socket_exists(endpoint)) return 0;
     return rename(endpoint, AUTH);
@@ -238,6 +262,9 @@ static int restart_adbd(int old_pid) {
     pid_t child = fork();
     if (child < 0) return -1;
     if (child == 0) {
+        sigset_t empty;
+        sigemptyset(&empty);
+        sigprocmask(SIG_SETMASK, &empty, NULL);
         execl("/system/bin/setprop", "setprop", "ctl.restart", "adbd", (char*)NULL);
         _exit(127);
     }
@@ -254,7 +281,7 @@ static int restart_adbd(int old_pid) {
     return -1;
 }
 static int restore_runtime(const char* endpoint, const struct record* record) {
-    if (record->pid <= 0 || daemon_pid() != record->pid) return 0;
+    if (!is_adbd_pid(record->pid)) return 0;
     if (restore_auth(endpoint, record->pid) != 0) return -1;
     struct record live;
     if (find_listener(record->pid, &live) && live.inode == record->inode) return 0;
@@ -267,7 +294,10 @@ int main(int argc, char** argv) {
         strstr(endpoint, "..") || strcmp(endpoint + strlen(endpoint) - 5, "/adbd") != 0) return 3;
     int lock = open(BASE "/lock", O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB) != 0) return 4;
-    signal(SIGTERM, stopped); signal(SIGINT, stopped);
+    struct sigaction action = {0};
+    action.sa_handler = stopped;
+    sigaction(SIGTERM, &action, NULL);
+    sigaction(SIGINT, &action, NULL);
     struct record record = {0};
     if (strcmp(operation, "restore") == 0) {
         bool receipt = read_record(&record);
@@ -277,17 +307,40 @@ int main(int argc, char** argv) {
     }
     if (strcmp(operation, "watch") != 0) return 6;
     if (detach_launcher() != 0) { report("DETACH_FAILED", daemon_pid(), errno); return 8; }
-    int handled_pid = -1, error_pid = -1;
+    // Use signalfd + inotify + pidfd in poll() to stay idle instead of scanning /proc every second.
+    sigset_t sigmask;
+    sigemptyset(&sigmask);
+    sigaddset(&sigmask, SIGTERM);
+    sigaddset(&sigmask, SIGINT);
+    int sigfd = -1;
+    if (sigprocmask(SIG_BLOCK, &sigmask, NULL) == 0) {
+        sigfd = signalfd(-1, &sigmask, SFD_NONBLOCK | SFD_CLOEXEC);
+        if (sigfd < 0) sigprocmask(SIG_UNBLOCK, &sigmask, NULL);
+    }
+    int ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    int wd_base = (ifd >= 0) ? inotify_add_watch(ifd, BASE, IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE | IN_CREATE) : -1;
+    int wd_sock = (ifd >= 0) ? inotify_add_watch(ifd, "/dev/socket", IN_CREATE | IN_MOVED_TO) : -1;
+    int handled_pid = -1, error_pid = -1, pending_pid = -1;
+    int pidfd = -1, retry_ms = 200;
     while (!stop_requested && is_enabled()) {
-        int pid = daemon_pid();
+        int pid = -1;
+        if (pidfd >= 0) {
+            pid = handled_pid > 0 ? handled_pid : error_pid;
+            if (handled_pid > 0 && socket_exists(AUTH)) prepare_auth(endpoint);
+        } else if (pending_pid > 0 && is_adbd_pid(pending_pid)) {
+            pid = pending_pid;
+        } else {
+            pending_pid = -1; retry_ms = 200;
+            pid = daemon_pid();
+        }
         if (pid > 0 && pid != handled_pid && pid != error_pid) {
             struct record next;
             if (find_listener(pid, &next)) {
+                pending_pid = -1; retry_ms = 200;
                 // Save enough information to restore even after an abnormal helper exit.
                 if (!save_record(&next)) {
-                    error_pid = pid; report("RECEIPT_FAILED", pid, errno); continue;
-                }
-                if (change_listener(&next, false) == 0) {
+                    error_pid = pid; report("RECEIPT_FAILED", pid, errno);
+                } else if (change_listener(&next, false) == 0) {
                     record = next;
                     if (prepare_auth(endpoint) == 0) { handled_pid = pid; report("ACTIVE", pid, 0); }
                     else {
@@ -298,10 +351,51 @@ int main(int argc, char** argv) {
                                recovery_error ? recovery_error : error);
                     }
                 } else if (error_pid != pid) { error_pid = pid; report("JDWP_ACCESS_FAILED", pid, errno); }
+                int target = handled_pid > 0 ? handled_pid : error_pid;
+                if (target > 0) {
+                    pidfd = open_adbd_pidfd(target);
+                    if (pidfd < 0 && !is_adbd_pid(target)) { handled_pid = -1; error_pid = -1; continue; }
+                }
+            } else {
+                pending_pid = pid;
             }
         }
-        sleep(1);
+        struct pollfd pfds[3];
+        nfds_t nfds = 0;
+        int idx_sig = -1, idx_ino = -1, idx_pid = -1;
+        if (sigfd >= 0) { idx_sig = (int)nfds; pfds[nfds++] = (struct pollfd){.fd = sigfd, .events = POLLIN, .revents = 0}; }
+        if (ifd >= 0 && (wd_base >= 0 || wd_sock >= 0)) { idx_ino = (int)nfds; pfds[nfds++] = (struct pollfd){.fd = ifd, .events = POLLIN, .revents = 0}; }
+        if (pidfd >= 0) { idx_pid = (int)nfds; pfds[nfds++] = (struct pollfd){.fd = pidfd, .events = POLLIN, .revents = 0}; }
+        int timeout_ms;
+        if (pending_pid > 0) {
+            // Back off while a newly started adbd finishes binding @jdwp-control.
+            timeout_ms = retry_ms;
+            if (retry_ms < 5000) retry_ms = retry_ms * 2 > 5000 ? 5000 : retry_ms * 2;
+        } else if (pidfd >= 0 && wd_base >= 0) {
+            // Steady state: wait without periodic wakeups until adbd exits, enabled changes, or a signal arrives.
+            timeout_ms = -1;
+        } else if (wd_sock >= 0 && wd_base >= 0) {
+            // No live adbd yet: /dev/socket inotify wakes immediately when init recreates the socket.
+            timeout_ms = 10000;
+        } else {
+            timeout_ms = 5000;
+        }
+        int ready = poll(pfds, nfds, timeout_ms);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (idx_sig >= 0 && (pfds[idx_sig].revents & POLLIN)) { drain_fd(sigfd); stop_requested = 1; break; }
+        if (idx_ino >= 0 && (pfds[idx_ino].revents & POLLIN)) drain_fd(ifd);
+        if (idx_pid >= 0 && (pfds[idx_pid].revents & (POLLIN | POLLHUP | POLLERR))) {
+            close(pidfd); pidfd = -1; handled_pid = -1; error_pid = -1;
+        }
+        if (pidfd < 0 && handled_pid > 0 && !is_adbd_pid(handled_pid)) handled_pid = -1;
+        if (pidfd < 0 && error_pid > 0 && !is_adbd_pid(error_pid)) error_pid = -1;
     }
+    if (pidfd >= 0) close(pidfd);
+    if (ifd >= 0) close(ifd);
+    if (sigfd >= 0) close(sigfd);
     int error = restore_runtime(endpoint, &record) == 0 ? 0 : errno;
     report(error == 0 ? "STOPPED" : "RESTORE_FAILED", daemon_pid(), error);
     close(lock);
